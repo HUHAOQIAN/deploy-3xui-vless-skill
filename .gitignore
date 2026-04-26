@@ -1,0 +1,8 @@
+config/
+*-vless.yaml
+*-vless.yml
+*.info.json
+.env
+__pycache__/
+*.pyc
+.DS_Store

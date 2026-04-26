@@ -1,0 +1,4 @@
+interface:
+  display_name: "Deploy 3X-UI VLESS"
+  short_description: "Automate 3X-UI VLESS VPS setup."
+  default_prompt: "Deploy 3X-UI VLESS on a new SSH host and generate a Clash Verge YAML."
