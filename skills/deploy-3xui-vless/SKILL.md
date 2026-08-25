@@ -106,6 +106,24 @@ curl -sk --http1.1 -o /dev/null -w "%{http_code}\n" --max-time 10 \
 
 Real case: Alibaba Cloud Indonesia -> China direct route gave 150 KB/s at peak hours; the same node through the Cloudflare relay measured 190 Mbps on fast.com. Keep direct (DNS-only) when the direct route is already good - the relay adds a hop and caps throughput at Cloudflare-edge quality.
 
+## Cloudflare Best-IP Optimization (latency)
+
+The Cloudflare relay fixes throughput but not latency: free-tier anycast often routes mainland-China users to a distant colo (e.g. LAX), so TLS handshakes can hit 2.5s at peak — the panel feels frozen even though bandwidth is fine. Different CF edge IPs from the *same* colo can have very different path quality; `scripts/cf_best_ip.py` scans hundreds of them and picks the fastest.
+
+```bash
+# Add CF ranges as DIRECT rules in the client proxy first (see below), then:
+python3 scripts/cf_best_ip.py --yaml config/<node>-vless.yaml
+# writes config/<node>-vless-cfip.yaml with `server:` swapped to the best IP
+# servername/Host stay the domain, so the TLS cert still validates
+```
+
+Two mandatory gotchas learned in the field:
+
+1. **Add CF ranges as DIRECT rules in the client's proxy config before scanning**, or the scan rides through the currently-selected proxy node and measures the wrong path. The 15 v4 ranges plus the node IP go at the very top of `rules:` as `IP-CIDR,<range>,DIRECT,no-resolve`.
+2. **Never rank by raw TCP-connect time when the client runs TUN mode** — TUN forges the local TCP handshake to ~1ms, so every IP looks identical. Measure the TLS handshake instead (end-to-end, TUN can't fake it). The script already does this.
+
+Real result: default IP TLS handshake 2.47s vs optimized IP 0.43s (5.7x faster), same node, same LAX colo. Re-run every few weeks — CF routing drifts.
+
 ## Validation
 
 After deployment, verify:
