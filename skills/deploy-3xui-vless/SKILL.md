@@ -124,6 +124,29 @@ Two mandatory gotchas learned in the field:
 
 Real result: default IP TLS handshake 2.47s vs optimized IP 0.43s (5.7x faster), same node, same LAX colo. Re-run every few weeks — CF routing drifts.
 
+## Unattended Best-IP Maintenance
+
+`scripts/cf_auto_optimize.py` keeps the chosen IP good over time; `assets/com.example.cf-optimize.plist` runs it via launchd. Schedule it during local peak hours — an IP that benchmarks well at 3am tells you nothing about 10pm, which is when the route actually degrades.
+
+Each run health-checks the configured IP (about 3 seconds) and exits unless it has degraded past a threshold or the last full scan is older than `RESCAN_DAYS`. On a real trigger it scans, applies the winner to both the local YAML and the Clash Verge profile, validates with the bundled mihomo binary, hot-reloads through the core's unix socket when that profile is active, and posts a desktop notification.
+
+```bash
+python3 scripts/cf_auto_optimize.py             # health check, scan only if needed
+python3 scripts/cf_auto_optimize.py --force     # force a full scan
+python3 scripts/cf_auto_optimize.py --dry-run   # measure and decide, touch nothing
+
+cp assets/com.example.cf-optimize.plist ~/Library/LaunchAgents/    # edit paths first
+launchctl load ~/Library/LaunchAgents/com.example.cf-optimize.plist
+```
+
+Safeguards worth keeping if you rewrite this:
+
+- **Bind every measurement socket to the physical interface** (macOS `IP_BOUND_IF`). Without it the result depends on which proxy node happens to be selected. Measured on one machine: 225 of 660 CF IPs were reachable when bound versus "all 198 reachable at 2ms" when not — the latter was the TUN stack answering its own SYNs.
+- **Resolve domains with a direct UDP DNS query**, not the system resolver. Under fake-ip TUN the system returns 198.18.x.x, so a health check would probe a placeholder address.
+- **Require a meaningful margin before switching** (15% here). Peak-hour latency on a healthy IP swung 420-660ms across consecutive runs; a smaller margin just makes the config flap.
+- **Filter candidates by throughput before ranking by latency.** The lowest-latency edges are often the most throttled: HKG IPs measured 384ms but only 0.6-1.2 Mbps, unusable for video, while LAX at 570ms delivered 85 Mbps.
+- **Validate before applying and roll back on failure**, so a bad write can never take the proxy down unattended.
+
 ## Validation
 
 After deployment, verify:

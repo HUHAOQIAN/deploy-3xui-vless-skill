@@ -17,6 +17,7 @@ import re
 import socket
 import ssl
 import statistics
+import subprocess
 import sys
 import time
 import urllib.request
@@ -30,6 +31,52 @@ FALLBACK_RANGES = [
 ]
 SPEED_HOST = "speed.cloudflare.com"
 SPEED_PATH = "/__down?bytes=50000000"
+
+# macOS IP_BOUND_IF：强制 socket 走指定物理网卡，绕开 TUN。
+# 没有它的话，测量结果取决于「当前激活的是哪个 Clash 配置」——挂着代理时
+# 测到的是 代理→CF 的链路，完全不是我们要的本机→CF。绑定后与代理状态无关。
+IP_BOUND_IF = 25
+
+
+def default_interface():
+    """默认路由的物理网卡名（en0 等）。拿不到就返回 None（退化为不绑定）。"""
+    try:
+        out = subprocess.run(["route", "-n", "get", "default"],
+                             capture_output=True, text=True, timeout=5).stdout
+        m = re.search(r"interface:\s*(\S+)", out)
+        if m and not m.group(1).startswith("utun"):
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+_IFINDEX = None
+
+
+def bind_to_iface(sock):
+    """把 socket 绑到物理网卡。绑不了就静默跳过（Linux/权限异常时仍可运行）。"""
+    global _IFINDEX
+    if _IFINDEX is None:
+        name = default_interface()
+        try:
+            _IFINDEX = socket.if_nametoindex(name) if name else 0
+        except OSError:
+            _IFINDEX = 0
+    if _IFINDEX:
+        try:
+            sock.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, _IFINDEX)
+        except OSError:
+            pass
+
+
+def connect_direct(ip, port=443, timeout=4.0):
+    """建一条绕开 TUN 的 TCP 连接。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    bind_to_iface(sock)
+    sock.settimeout(timeout)
+    sock.connect((ip, port))
+    return sock
 
 
 def fetch_ranges():
@@ -58,10 +105,11 @@ def sample_ips(ranges, per_slash16=6, seed=None):
     return ips
 
 
-def tcp_ping(ip, port=443, attempts=3, timeout=1.2):
-    """TLS 握手延迟（端到端真实值）。注意不能用纯 TCP connect 计时：
-    本机开 TUN 时 TCP 三次握手会被本地伪造成 ~1ms，完全失真；TLS 握手是
-    端到端的，TUN 骗不了。用 speed.cloudflare.com 作 SNI，走真实边缘。"""
+def probe_latency(ip, port=443, attempts=3, timeout=2.5):
+    """TLS 握手延迟（端到端真实值）。两个必须点：
+    1. 不能用纯 TCP connect 计时——开 TUN 时三次握手被本地伪造成 ~1ms，完全失真；
+       TLS 握手是端到端的，TUN 骗不了。
+    2. 必须绑物理网卡，否则测的是「当前代理节点→CF」而不是「本机→CF」。"""
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -69,7 +117,7 @@ def tcp_ping(ip, port=443, attempts=3, timeout=1.2):
     for _ in range(attempts):
         start = time.monotonic()
         try:
-            raw = socket.create_connection((ip, port), timeout=timeout)
+            raw = connect_direct(ip, port, timeout)
             tls = ctx.wrap_socket(raw, server_hostname=SPEED_HOST)
             rtts.append((time.monotonic() - start) * 1000)
             tls.close()
@@ -80,11 +128,15 @@ def tcp_ping(ip, port=443, attempts=3, timeout=1.2):
     return {"ip": ip, "rtt": statistics.median(rtts), "loss": 1 - len(rtts) / attempts}
 
 
+# 旧名保留，避免外部调用断掉
+tcp_ping = probe_latency
+
+
 def http_speed(ip, seconds=6.0):
     """连到指定 IP，SNI/Host 用 speed.cloudflare.com，测下载吞吐 (Mbps)，并取 colo。"""
     ctx = ssl.create_default_context()
     try:
-        raw = socket.create_connection((ip, 443), timeout=4)
+        raw = connect_direct(ip, 443, timeout=4)
         tls = ctx.wrap_socket(raw, server_hostname=SPEED_HOST)
         tls.settimeout(4)
         req = (f"GET {SPEED_PATH} HTTP/1.1\r\nHost: {SPEED_HOST}\r\n"
@@ -128,7 +180,7 @@ def main():
     parser.add_argument("--seed", type=int, default=None, help="采样随机种子（复现用）")
     args = parser.parse_args()
 
-    print("== 阶段 1/2: TCP 延迟扫描 ==", file=sys.stderr)
+    print(f"== 阶段 1/2: TLS 握手延迟扫描 (绑定网卡 {default_interface() or '未绑定'}) ==", file=sys.stderr)
     ips = sample_ips(fetch_ranges(), seed=args.seed)[: args.samples]
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=100) as pool:
@@ -144,9 +196,10 @@ def main():
     rtts = [r["rtt"] for r in results]
     spread = statistics.pstdev(rtts)
     if statistics.median(rtts) < 30:
-        print(f"⚠️  疑似测量被代理污染或 TLS 计时异常: 中位延迟仅 "
-              f"{statistics.median(rtts):.0f}ms。若开着 TUN，请确认 CF 网段 DIRECT "
-              "规则已生效；否则测的是代理→CF 的链路，结果无意义。", file=sys.stderr)
+        print(f"⚠️  中位延迟仅 {statistics.median(rtts):.0f}ms，疑似未真正直连（网卡绑定失败？）"
+              "结果可能无意义。", file=sys.stderr)
+    if not default_interface():
+        print("⚠️  未能识别物理网卡，测量可能穿过当前代理。", file=sys.stderr)
 
     print(f"可连通 {reachable}/{len(ips)}，延迟最低 {results[0]['rtt']:.0f}ms", file=sys.stderr)
     print("== 阶段 2/2: 下载测速 (逐个串行，保证公平) ==", file=sys.stderr)
