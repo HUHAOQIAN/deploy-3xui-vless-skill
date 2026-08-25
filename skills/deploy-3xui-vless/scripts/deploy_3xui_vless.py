@@ -15,8 +15,16 @@ import uuid
 
 
 def run(cmd, *, input_text=None, capture=True, check=True):
-    print("+ " + " ".join(cmd), file=sys.stderr)
-    return subprocess.run(cmd, input=input_text, text=True, capture_output=capture, check=check)
+    display = " ".join(cmd)
+    if len(display) > 160:
+        display = display[:160] + " ...[truncated]"
+    print("+ " + display, file=sys.stderr)
+    try:
+        return subprocess.run(cmd, input=input_text, text=True, capture_output=capture, check=check)
+    except subprocess.CalledProcessError as exc:
+        if exc.stderr:
+            print(exc.stderr[-2000:], file=sys.stderr)
+        raise SystemExit(f"command failed with exit status {exc.returncode}: {display}")
 
 
 def ssh(host, script, *, check=True):
@@ -167,7 +175,11 @@ export CF_Key="$SAVED_CF_Key" CF_Email="$SAVED_CF_Email"
 DOMAIN={sh(domain)}
 mkdir -p "/root/cert/${{DOMAIN}}"
 /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null
+if openssl x509 -checkend 2592000 -noout -in "/root/cert/${{DOMAIN}}/fullchain.pem" 2>/dev/null; then
+  echo "certificate still valid for 30+ days, skipping issue"
+else
 /root/.acme.sh/acme.sh --issue --dns dns_cf -d "$DOMAIN" --keylength ec-256 --force
+fi
 /root/.acme.sh/acme.sh --installcert -d "$DOMAIN" --ecc \
   --key-file "/root/cert/${{DOMAIN}}/privkey.pem" \
   --fullchain-file "/root/cert/${{DOMAIN}}/fullchain.pem" \
@@ -188,7 +200,11 @@ DOMAIN={sh(domain)}
 mkdir -p "/root/cert/${{DOMAIN}}"
 /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null
 systemctl stop x-ui || true
+if openssl x509 -checkend 2592000 -noout -in "/root/cert/${{DOMAIN}}/fullchain.pem" 2>/dev/null; then
+  echo "certificate still valid for 30+ days, skipping issue"
+else
 /root/.acme.sh/acme.sh --issue -d "$DOMAIN" --standalone --httpport 80 --keylength ec-256 --force
+fi
 /root/.acme.sh/acme.sh --installcert -d "$DOMAIN" --ecc \
   --key-file "/root/cert/${{DOMAIN}}/privkey.pem" \
   --fullchain-file "/root/cert/${{DOMAIN}}/fullchain.pem" \
@@ -220,88 +236,138 @@ fi
     )
 
 
-def create_inbound(host, *, server, domain, inbound_port, ws_path, remark, proxy_name, tls_enabled):
+def create_inbound(host, *, server, domain, inbound_port, ws_path, remark, proxy_name, tls_enabled, panel_port, panel):
     client_id = str(uuid.uuid4())
     email = f"{remark}-{secrets.token_hex(4)}"
     sub_id = secrets.token_urlsafe(8)
-    remote_yaml = f"/root/{remark}-vless.yaml"
+    settings = {
+        "clients": [{
+            "id": client_id, "flow": "", "email": email, "limitIp": 0,
+            "totalGB": 0, "expiryTime": 0, "enable": True, "tgId": 0,
+            "subId": sub_id, "reset": 0,
+        }],
+        "decryption": "none",
+        "fallbacks": [],
+    }
+    if tls_enabled:
+        stream_settings = {
+            "network": "ws",
+            "security": "tls",
+            "externalProxy": [],
+            "tlsSettings": {
+                "serverName": domain,
+                "minVersion": "1.2",
+                "maxVersion": "1.3",
+                "cipherSuites": "",
+                "rejectUnknownSni": False,
+                "disableSystemRoot": False,
+                "enableSessionResumption": False,
+                "certificates": [{
+                    "certificateFile": f"/root/cert/{domain}/fullchain.pem",
+                    "keyFile": f"/root/cert/{domain}/privkey.pem",
+                    "oneTimeLoading": False,
+                    "usage": "encipherment",
+                    "buildChain": False,
+                }],
+                "alpn": ["h2", "http/1.1"],
+                "settings": {"fingerprint": "chrome"},
+            },
+            "wsSettings": {
+                "acceptProxyProtocol": False,
+                "path": ws_path,
+                "host": domain,
+                "headers": {},
+                "heartbeatPeriod": 0,
+            },
+        }
+    else:
+        stream_settings = {
+            "network": "tcp",
+            "security": "none",
+            "externalProxy": [],
+            "tcpSettings": {
+                "acceptProxyProtocol": False,
+                "header": {"type": "none"},
+            },
+        }
+    sniffing = {"enabled": False, "destOverride": ["http", "tls", "quic", "fakedns"], "metadataOnly": False, "routeOnly": False}
+    payload = {
+        "up": 0, "down": 0, "total": 0, "remark": remark, "enable": True,
+        "expiryTime": 0, "listen": "", "port": inbound_port, "protocol": "vless",
+        "tag": f"inbound-{inbound_port}",
+        "settings": json.dumps(settings, separators=(",", ":")),
+        "streamSettings": json.dumps(stream_settings, separators=(",", ":")),
+        "sniffing": json.dumps(sniffing, separators=(",", ":")),
+    }
+    request = {
+        "panel_port": panel_port,
+        "web_base_path": panel["web_base_path"],
+        "port": inbound_port,
+        "payload": payload,
+    }
     py = r'''
-import json, pathlib, sqlite3, sys
-server, domain, port_s, ws_path, remark, proxy_name, client_id, email, sub_id, remote_yaml, tls_s = sys.argv[1:]
-port = int(port_s)
-tls_enabled = tls_s == "1"
-settings = {
-    "clients": [{
-        "id": client_id, "flow": "", "email": email, "limitIp": 0,
-        "totalGB": 0, "expiryTime": 0, "enable": True, "tgId": "",
-        "subId": sub_id, "reset": 0,
-    }],
-    "decryption": "none",
-    "fallbacks": []
-}
-if tls_enabled:
-    stream_settings = {
-        "network": "ws",
-        "security": "tls",
-        "externalProxy": [],
-        "tlsSettings": {
-            "serverName": domain,
-            "minVersion": "1.2",
-            "maxVersion": "1.3",
-            "cipherSuites": "",
-            "rejectUnknownSni": False,
-            "disableSystemRoot": False,
-            "enableSessionResumption": False,
-            "certificates": [{
-                "certificateFile": f"/root/cert/{domain}/fullchain.pem",
-                "keyFile": f"/root/cert/{domain}/privkey.pem",
-                "oneTimeLoading": False,
-                "usage": "encipherment",
-                "buildChain": False,
-            }],
-            "alpn": ["h2", "http/1.1"],
-            "settings": {"fingerprint": "chrome"},
-        },
-        "wsSettings": {
-            "acceptProxyProtocol": False,
-            "path": ws_path,
-            "host": domain,
-            "headers": {},
-            "heartbeatPeriod": 0,
-        },
-    }
-else:
-    stream_settings = {
-        "network": "tcp",
-        "security": "none",
-        "externalProxy": [],
-        "tcpSettings": {
-            "acceptProxyProtocol": False,
-            "header": {"type": "none"}
-        },
-    }
-sniffing = {"enabled": False, "destOverride": ["http", "tls", "quic", "fakedns"], "metadataOnly": False, "routeOnly": False}
-con = sqlite3.connect("/etc/x-ui/x-ui.db")
-cur = con.cursor()
-cur.execute("delete from client_traffics where inbound_id in (select id from inbounds where tag=? or port=?)", (f"inbound-{port}", port))
-cur.execute("delete from inbounds where tag=? or port=?", (f"inbound-{port}", port))
-cur.execute("""
-insert into inbounds (user_id, up, down, total, all_time, remark, enable, expiry_time, traffic_reset, last_traffic_reset_time, listen, port, protocol, settings, stream_settings, tag, sniffing)
-values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-""", (1, 0, 0, 0, 0, remark, 1, 0, "never", 0, "", port, "vless", json.dumps(settings, separators=(",", ":")), json.dumps(stream_settings, separators=(",", ":")), f"inbound-{port}", json.dumps(sniffing, separators=(",", ":"))))
-inbound_id = cur.lastrowid
-cur.execute("insert into client_traffics (inbound_id, enable, email, up, down, all_time, expiry_time, total, reset, last_online) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (inbound_id, 1, email, 0, 0, 0, 0, 0, 0, 0))
-con.commit()
-con.close()
-if tls_enabled:
-    yaml = f"""mixed-port: 7890
-allow-lan: false
-mode: rule
-log-level: info
-ipv6: false
+import json, os, ssl, sys, time, urllib.error, urllib.parse, urllib.request
+request = json.load(sys.stdin)
+token = os.environ["XUI_API_TOKEN"]
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+headers = {"Authorization": "Bearer " + token}
+base = None
+for attempt in range(10):
+    for scheme in ("https", "http"):
+        candidate = scheme + "://127.0.0.1:" + str(request["panel_port"]) + "/" + request["web_base_path"]
+        try:
+            with opener.open(urllib.request.Request(candidate + "/panel/api/inbounds/list", headers=headers), timeout=15) as resp:
+                body = json.loads(resp.read().decode())
+            if body.get("success") is not None:
+                base = candidate
+                break
+        except Exception as exc:
+            print(f"probe {scheme} attempt {attempt}: {type(exc).__name__}: {exc}", file=sys.stderr)
+            continue
+    if base:
+        break
+    time.sleep(2)
+if not base:
+    raise SystemExit("panel is unreachable on http/https after retries")
 
-proxies:
-  - name: {proxy_name}
+def call(path, data=None, extra_headers=None):
+    all_headers = dict(headers)
+    all_headers.update(extra_headers or {})
+    req = urllib.request.Request(base + path, data=data, headers=all_headers)
+    try:
+        with opener.open(req, timeout=30) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(f"panel API {path} failed: HTTP {exc.code} {exc.read().decode()[:300]}")
+
+existing = call("/panel/api/inbounds/list").get("obj") or []
+for item in existing:
+    if item.get("port") == request["port"]:
+        call("/panel/api/inbounds/del/" + str(item["id"]), data=b"")
+body = call("/panel/api/inbounds/add", data=json.dumps(request["payload"]).encode(), extra_headers={"Content-Type": "application/json"})
+if not body.get("success"):
+    raise SystemExit(f"inbound add failed: {body}")
+print(json.dumps({"inbound_id": (body.get("obj") or {}).get("id")}))
+'''
+    script = (
+        "set -e\n"
+        "XUI_API_TOKEN=$(/usr/local/x-ui/x-ui setting -getApiToken 2>/dev/null | grep -oE 'apiToken: [A-Za-z0-9._~+/=-]+' | tail -1 | cut -d' ' -f2)\n"
+        "test -n \"$XUI_API_TOKEN\"\n"
+        "export XUI_API_TOKEN\n"
+        "python3 -c " + sh(py) + " <<'JSON'\n" + json.dumps(request) + "\nJSON\n"
+        "systemctl restart x-ui\n"
+    )
+    result = ssh(host, script)
+    meta = json.loads(result.stdout.splitlines()[-1])
+    return {"inbound_id": meta["inbound_id"], "uuid": client_id, "email": email}
+
+
+def build_clash_yaml(*, proxy_name, server, port, client_id, tls_enabled, domain=None, ws_path=None):
+    if tls_enabled:
+        proxy = f"""  - name: {proxy_name}
     type: vless
     server: {server}
     port: {port}
@@ -315,28 +381,9 @@ proxies:
       path: {ws_path}
       headers:
         Host: {domain}
-
-proxy-groups:
-  - name: PROXY
-    type: select
-    proxies:
-      - {proxy_name}
-      - DIRECT
-
-rules:
-  - GEOIP,LAN,DIRECT
-  - GEOIP,CN,DIRECT
-  - MATCH,PROXY
 """
-else:
-    yaml = f"""mixed-port: 7890
-allow-lan: false
-mode: rule
-log-level: info
-ipv6: false
-
-proxies:
-  - name: {proxy_name}
+    else:
+        proxy = f"""  - name: {proxy_name}
     type: vless
     server: {server}
     port: {port}
@@ -344,7 +391,15 @@ proxies:
     network: tcp
     tls: false
     udp: true
+"""
+    return f"""mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+ipv6: false
 
+proxies:
+{proxy}
 proxy-groups:
   - name: PROXY
     type: select
@@ -357,13 +412,6 @@ rules:
   - GEOIP,CN,DIRECT
   - MATCH,PROXY
 """
-pathlib.Path(remote_yaml).write_text(yaml)
-print(json.dumps({"inbound_id": inbound_id, "uuid": client_id, "email": email, "remote_yaml": remote_yaml}))
-'''
-    values = [server, domain or "", str(inbound_port), ws_path, remark, proxy_name, client_id, email, sub_id, remote_yaml, "1" if tls_enabled else "0"]
-    script = "python3 - " + " ".join(map(sh, values)) + " <<'PY'\n" + py + "\nPY\nsystemctl restart x-ui\n"
-    result = ssh(host, script)
-    return json.loads(result.stdout.splitlines()[-1])
 
 
 def validate(host, *, server, domain, ip, panel_port, inbound_port, tls_enabled):
@@ -457,9 +505,22 @@ def main():
         remark=remark,
         proxy_name=proxy_name,
         tls_enabled=tls_enabled,
+        panel_port=args.panel_port,
+        panel=panel,
+    )
+    metadata["remote_yaml"] = f"/root/{remark}-vless.yaml"
+    yaml_text = build_clash_yaml(
+        proxy_name=proxy_name,
+        server=server,
+        port=args.inbound_port,
+        client_id=metadata["uuid"],
+        tls_enabled=tls_enabled,
+        domain=args.domain,
+        ws_path=args.ws_path,
     )
     local_output.parent.mkdir(parents=True, exist_ok=True)
-    scp(f"{args.host}:{metadata['remote_yaml']}", str(local_output))
+    local_output.write_text(yaml_text)
+    scp(str(local_output), f"{args.host}:{metadata['remote_yaml']}")
 
     validation = {"status": "not_run"}
     try:
