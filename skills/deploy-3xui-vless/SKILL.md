@@ -5,6 +5,15 @@ description: "Provision a new SSH-accessible VPS with 3X-UI, VLESS, Clash Verge 
 
 # Deploy 3X-UI VLESS
 
+## Install Locations
+
+This skill works in both Claude Code and Codex:
+
+- Claude Code: `~/.claude/skills/deploy-3xui-vless`
+- Codex: `~/.codex/skills/deploy-3xui-vless`
+
+Commands below use `${SKILL_DIR:-$HOME/.claude/skills/deploy-3xui-vless}`; set `SKILL_DIR` if the skill lives elsewhere.
+
 ## Profiles
 
 Choose one profile based on what the user has:
@@ -18,7 +27,7 @@ Choose one profile based on what the user has:
 Cloudflare domain:
 
 ```bash
-python3 ~/.codex/skills/deploy-3xui-vless/scripts/deploy_3xui_vless.py \
+python3 "${SKILL_DIR:-$HOME/.claude/skills/deploy-3xui-vless}"/scripts/deploy_3xui_vless.py \
   --profile cloudflare-domain \
   --host myvps \
   --domain node.example.com \
@@ -30,7 +39,7 @@ python3 ~/.codex/skills/deploy-3xui-vless/scripts/deploy_3xui_vless.py \
 Manual domain:
 
 ```bash
-python3 ~/.codex/skills/deploy-3xui-vless/scripts/deploy_3xui_vless.py \
+python3 "${SKILL_DIR:-$HOME/.claude/skills/deploy-3xui-vless}"/scripts/deploy_3xui_vless.py \
   --profile manual-domain \
   --host myvps \
   --domain node.example.com \
@@ -40,7 +49,7 @@ python3 ~/.codex/skills/deploy-3xui-vless/scripts/deploy_3xui_vless.py \
 IP only:
 
 ```bash
-python3 ~/.codex/skills/deploy-3xui-vless/scripts/deploy_3xui_vless.py \
+python3 "${SKILL_DIR:-$HOME/.claude/skills/deploy-3xui-vless}"/scripts/deploy_3xui_vless.py \
   --profile ip-only \
   --host myvps \
   --local-output ./config/node-vless.yaml

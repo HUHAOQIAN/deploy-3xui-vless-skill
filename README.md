@@ -1,6 +1,6 @@
 # Deploy 3X-UI VLESS Skill
 
-This repository contains a Codex skill that deploys 3X-UI on a VPS and generates a Clash Verge YAML.
+This repository contains an agent skill that deploys 3X-UI on a VPS and generates a Clash Verge YAML. It works with both Claude Code and Codex.
 
 It supports three beginner-friendly modes:
 
@@ -10,7 +10,20 @@ It supports three beginner-friendly modes:
 
 ## Install
 
-Copy the skill folder into Codex skills:
+### Claude Code
+
+```bash
+mkdir -p ~/.claude/skills
+cp -R skills/deploy-3xui-vless ~/.claude/skills/
+```
+
+Then start a new Claude Code session and ask:
+
+```text
+Use the deploy-3xui-vless skill to deploy my VPS.
+```
+
+### Codex
 
 ```bash
 mkdir -p ~/.codex/skills
@@ -27,7 +40,7 @@ Use deploy-3xui-vless to deploy my VPS.
 
 You need SSH access to the VPS. Root SSH is easiest.
 
-If your provider gives you `ubuntu` plus a password, ask Codex to:
+If your provider gives you `ubuntu` plus a password, ask your agent (Claude Code or Codex) to:
 
 ```text
 Add my local SSH public key to ubuntu, then use sudo to add it to root, then create an SSH config alias.
@@ -53,7 +66,7 @@ export CF_Email='you@example.com'
 Run:
 
 ```bash
-python3 ~/.codex/skills/deploy-3xui-vless/scripts/deploy_3xui_vless.py \
+python3 "${SKILL_DIR:-$HOME/.claude/skills/deploy-3xui-vless}"/scripts/deploy_3xui_vless.py \
   --profile cloudflare-domain \
   --host myvps \
   --domain node.example.com \
@@ -81,7 +94,7 @@ node.example.com -> your VPS public IP
 Make sure TCP 80 is open, then run:
 
 ```bash
-python3 ~/.codex/skills/deploy-3xui-vless/scripts/deploy_3xui_vless.py \
+python3 "${SKILL_DIR:-$HOME/.claude/skills/deploy-3xui-vless}"/scripts/deploy_3xui_vless.py \
   --profile manual-domain \
   --host myvps \
   --domain node.example.com \
@@ -93,7 +106,7 @@ python3 ~/.codex/skills/deploy-3xui-vless/scripts/deploy_3xui_vless.py \
 Use this if you only have a VPS IP and no domain.
 
 ```bash
-python3 ~/.codex/skills/deploy-3xui-vless/scripts/deploy_3xui_vless.py \
+python3 "${SKILL_DIR:-$HOME/.claude/skills/deploy-3xui-vless}"/scripts/deploy_3xui_vless.py \
   --profile ip-only \
   --host myvps \
   --local-output ./config/node-vless.yaml
