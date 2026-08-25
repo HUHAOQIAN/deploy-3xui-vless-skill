@@ -84,3 +84,16 @@ IP-only profile uses:
 - If `manual-domain` certificate issuing fails, confirm DNS A record, TCP `80`, and that no other process is binding port `80`.
 - If local DNS is affected by a proxy, verify with Cloudflare DNS-over-HTTPS or from another VPS.
 - If `sqlite3` CLI is missing, use Python's `sqlite3` module; the deployer already does this.
+
+## Slow Node Diagnosis
+
+Work through these layers before blaming the VPS:
+
+1. Server ingress: `curl -o /dev/null -sw "%{speed_download}\n" http://cachefly.cachefly.net/50mb.test` on the VPS.
+2. Server egress, no client leg: scp a test file server-to-server between two VPSes (single stream, then 4 parallel). Healthy numbers here mean the VPS and its bandwidth plan are fine.
+3. Client leg: ping/traceroute the node IP from the client. High RTT for the geography (e.g. 400+ ms to a neighboring country) plus packet loss means a bad or detoured route.
+4. Beware nested measurements: if the client machine runs a TUN/system proxy, tests toward the new node (ssh, ping, speed tests) may silently ride through the currently selected proxy node. Verify with `echo $SSH_CLIENT` on the target - if it shows another proxy's IP, add a DIRECT rule for the node IP (`IP-CIDR,<ip>/32,DIRECT,no-resolve`) before trusting any measurement.
+
+If layers 1-2 are healthy and layer 3 is bad, the fix is routing, not the server: enable the Cloudflare proxy relay (see SKILL.md), or change entry point.
+
+3x-ui v3.7+ notes: inbounds must be created through `/panel/api` with an `Authorization: Bearer` token (`x-ui setting -getApiToken`); raw sqlite writes break against the restructured schema, and `/login` sits behind CSRF protection. The panel serves HTTPS once a web certificate is installed. Repeated `acme.sh --force` issuance hits Let's Encrypt rate limits (HTTP 429) - the deployer skips issuance while the existing certificate is valid for 30+ days.

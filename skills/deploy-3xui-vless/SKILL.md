@@ -82,6 +82,30 @@ Do not commit generated YAML or `.info.json` files unless the user explicitly as
 - IP-only profile: `VLESS + TCP`, no TLS
 - Remote YAML path: `/root/<remark>-vless.yaml`
 
+## Cloudflare Proxy Relay (orange cloud)
+
+When the client's direct route to the VPS is congested or lossy (symptoms: single-digit Mbps or worse through the node while the VPS itself has healthy bandwidth server-to-server; high RTT and packet loss on ping), enable the Cloudflare proxy so traffic relays through Cloudflare's edge instead of the bad direct route:
+
+- At deploy time: add `--cf-proxied` (cloudflare-domain profile only).
+- After deploy: flip the record to Proxied (orange cloud) in the Cloudflare dashboard. No client YAML change is needed either way — the domain simply starts resolving to Cloudflare edge IPs.
+
+Requirements: `VLESS + WS + TLS` on port `443` (the cloudflare-domain profile default) and zone SSL mode Full. Do not use with `ip-only` (no domain) or non-WebSocket transports.
+
+Verify the relayed path from any machine:
+
+```bash
+curl -sk -o /dev/null -D - https://<domain>/ray | grep -iE "HTTP/|server:|sec-websocket|cf-ray"
+# expect: HTTP 400, server: cloudflare, sec-websocket-version: 13
+
+curl -sk --http1.1 -o /dev/null -w "%{http_code}\n" --max-time 10 \
+  -H "Upgrade: websocket" -H "Connection: Upgrade" \
+  -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" -H "Sec-WebSocket-Version: 13" \
+  https://<domain>/ray
+# expect: 101 (curl then times out holding the socket open - that is success)
+```
+
+Real case: Alibaba Cloud Indonesia -> China direct route gave 150 KB/s at peak hours; the same node through the Cloudflare relay measured 190 Mbps on fast.com. Keep direct (DNS-only) when the direct route is already good - the relay adds a hop and caps throughput at Cloudflare-edge quality.
+
 ## Validation
 
 After deployment, verify:

@@ -74,7 +74,7 @@ def cf_request(method, path, email, key, payload=None):
     return body
 
 
-def upsert_cloudflare_dns(domain, zone, ip, email, key):
+def upsert_cloudflare_dns(domain, zone, ip, email, key, proxied=False):
     zone_body = cf_request("GET", f"/zones?name={urllib.parse.quote(zone)}", email, key)
     zones = zone_body.get("result") or []
     if not zones:
@@ -86,7 +86,7 @@ def upsert_cloudflare_dns(domain, zone, ip, email, key):
         email,
         key,
     )
-    payload = {"type": "A", "name": domain, "content": ip, "ttl": 120, "proxied": False}
+    payload = {"type": "A", "name": domain, "content": ip, "ttl": 1 if proxied else 120, "proxied": proxied}
     records = rec_body.get("result") or []
     if records:
         result = cf_request("PUT", f"/zones/{zone_id}/dns_records/{records[0]['id']}", email, key, payload)
@@ -448,6 +448,7 @@ def main():
     parser.add_argument("--domain", help="DNS name for domain profiles, e.g. node.example.com.")
     parser.add_argument("--zone", help="Cloudflare zone for cloudflare-domain, e.g. example.com.")
     parser.add_argument("--cf-source-host", help="SSH host with /root/.acme.sh/account.conf containing SAVED_CF_Key and SAVED_CF_Email.")
+    parser.add_argument("--cf-proxied", action="store_true", help="Enable the Cloudflare proxy (orange cloud) on the DNS record. Use when the direct route between client and VPS is congested or lossy; traffic then relays through Cloudflare's edge. Requires the cloudflare-domain profile (WS+TLS on 443). The client YAML needs no changes.")
     parser.add_argument("--ip", help="Target IPv4. Defaults to HostName from ssh config or remote public IP.")
     parser.add_argument("--panel-port", type=int, default=2026)
     parser.add_argument("--inbound-port", type=int, default=443)
@@ -468,6 +469,8 @@ def main():
         raise SystemExit(f"{args.profile} requires --domain.")
     if args.profile == "cloudflare-domain" and not args.zone:
         raise SystemExit("cloudflare-domain requires --zone.")
+    if args.cf_proxied and args.profile != "cloudflare-domain":
+        raise SystemExit("--cf-proxied requires the cloudflare-domain profile.")
 
     server = args.domain if tls_enabled else ip
     remark = args.remark or args.host.replace("vps", "").strip("-") or args.host
@@ -482,7 +485,7 @@ def main():
 
     if args.profile == "cloudflare-domain":
         cf_key, cf_email = get_cf_credentials(args.cf_source_host)
-        upsert_cloudflare_dns(args.domain, args.zone, ip, cf_email, cf_key)
+        upsert_cloudflare_dns(args.domain, args.zone, ip, cf_email, cf_key, proxied=args.cf_proxied)
     elif args.profile == "manual-domain":
         ensure_domain_points_to_ip(args.domain, ip, args.skip_dns_check)
 
@@ -566,6 +569,7 @@ def main():
         "remote_yaml": metadata["remote_yaml"],
         "certificate_fullchain": f"/root/cert/{args.domain}/fullchain.pem" if tls_enabled else None,
         "certificate_key": f"/root/cert/{args.domain}/privkey.pem" if tls_enabled else None,
+        "cf_proxied": args.cf_proxied if args.profile == "cloudflare-domain" else None,
         "external_validation": validation,
     }
     local_info_output.parent.mkdir(parents=True, exist_ok=True)

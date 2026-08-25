@@ -74,6 +74,8 @@ python3 "${SKILL_DIR:-$HOME/.claude/skills/deploy-3xui-vless}"/scripts/deploy_3x
   --local-output ./config/node-vless.yaml
 ```
 
+Add `--cf-proxied` to relay traffic through Cloudflare's edge (orange cloud) — use this when the direct route between you and the VPS is congested; the client YAML stays the same. You can also flip the orange cloud on later in the Cloudflare dashboard.
+
 The script creates DNS, issues a certificate, configures 3X-UI, and writes:
 
 ```text
